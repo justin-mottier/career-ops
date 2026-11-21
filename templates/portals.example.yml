@@ -1735,6 +1735,21 @@ search_queries:
 #     selectedFields: { country: ["Germany"] }   # optional facet filter
 #   enabled: true
 #
+# - name: Example Digital Recruiters Co
+#   # Digital Recruiters career site (French ATS) on a branded domain such as
+#   # jobs.exampleco.com. The listing comes from the public job-ads API on
+#   # api.digitalrecruiters.com, keyed by that domain. No auto-detection
+#   # (branded domains have no vendor pattern), so provider: digitalrecruiters
+#   # must always be set explicitly.
+#   careers_url: https://jobs.exampleco.com
+#   provider: digitalrecruiters
+#   max_pages: 20          # optional page cap (100 jobs/page, default 20, max 100)
+#   digitalrecruiters:     # optional config block
+#     locale: fr_FR          # API locale (default fr_FR)
+#     lang: fr               # posting-page path prefix (default: the locale's language)
+#     excludeContracts: [Stage, Alternance]   # optional, matched on the contract label
+#   enabled: true
+#
 # - name: Example Avature Co
 #   # Avature career site. Auto-detects any *.avature.net host; for a branded
 #   # host that proxies Avature (detect() won't auto-claim it), set
@@ -3035,6 +3050,15 @@ tracked_companies:
     careers_url: https://jobs.eu.lever.co/diabolocom
     notes: "Paris FR. AI-native contact center (CCaaS) platform — Frost & Sullivan 2026 AI CX Leader in Europe; hybrid LLM/SLM architecture powering Agent Assist, Voice Analytics, and automated QA."
     enabled: true
+
+  - name: Exail
+    careers_url: https://jobs.exail.com
+    provider: digitalrecruiters
+    digitalrecruiters:
+      locale: fr_FR
+      excludeContracts: [Stage, Alternance]
+    notes: "France / Belgium. Navigation, maritime robotics and photonics (Digital Recruiters board, ~140 postings)."
+    enabled: false
 
   # -- UK & Ireland AI (EU-friendly hiring) --
 
