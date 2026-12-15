@@ -64,6 +64,12 @@ const HARD_EXPIRED_PATTERNS = [
   // renders. Spelled in the normalized alphabet like every pattern here.
   /can't view this job because it's not available/i,
   /the page you are looking for doesn.t exist/i,
+  // Taleez keeps a closed posting's full JD and its APPLY control (disabled
+  // by a CSS class the text does not see), and says it is closed only in an
+  // error bar under the header: "This job posting is not available anymore"
+  // (English career sites, e.g. ACC's), "Le recrutement est fermé pour cette
+  // offre" (French ones, below).
+  /\bthis job posting is not available anymore\b/i,
   // Eightfold career sites (e.g. netapp.eightfold.ai) render a closed req as a
   // near-empty page whose only body is "The job you are looking for may have
   // closed." Without this it read as insufficient_content (uncertain). Anchored
@@ -97,6 +103,8 @@ const HARD_EXPIRED_PATTERNS = [
   /offre (cloturee|desactivee|terminee)/i,
   /ce poste n'est plus (disponible|a pourvoir|ouvert)/i,
   /recrutement (termine|cloture)/i,
+  // Taleez's French error bar (see the English one above).
+  /\ble recrutement est ferme pour cette offre\b/i,
   /candidatures (closes|cloturees)/i,
   // Polish (pracuj.pl and boards on the same layout keep an archived offer
   // online, "Aplikuj" button included, and say it is closed only in a banner).

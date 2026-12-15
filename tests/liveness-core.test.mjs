@@ -31,6 +31,18 @@ expired('Nous sommes désolés… L’emploi pour lequel vous essayez de postule
   ? pass('Thales/Phenom FR "emploi ... a été pourvu" -> expired')
   : fail('Thales/Phenom FR "emploi ... a été pourvu" NOT classified expired');
 
+// Taleez keeps a closed posting's JD and APPLY button and says it is closed
+// only in an error bar under the header, in the career site's language.
+expired('Full Stack Developer (F/M) Billy-Berclau - Permanent APPLY Send by email This job posting is not available anymore About Automotive Cells Company (ACC)')
+  === 'expired'
+  ? pass('Taleez EN "This job posting is not available anymore" -> expired')
+  : fail('Taleez EN "This job posting is not available anymore" NOT classified expired');
+
+expired('Ingénieur Systèmes & Réseaux Billy-Berclau - CDI POSTULER Le recrutement est fermé pour cette offre À propos', ['Postuler'])
+  === 'expired'
+  ? pass('Taleez FR "Le recrutement est fermé pour cette offre" -> expired')
+  : fail('Taleez FR "Le recrutement est fermé pour cette offre" NOT classified expired');
+
 // Regression: the original phrasing still classifies as expired.
 expired('This position has been filled. Apply') === 'expired'
   ? pass('"position has been filled" still -> expired')
