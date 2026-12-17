@@ -11,14 +11,17 @@ import { accumulateTokens, createAgentTextJoiner, isFatalGenericStderr, killMsFo
 import { spawnHeadlessCli } from "@/lib/spawn-cli.mjs";
 import { careerOpsRoot, readMemory, findReportFile, readInbox, readScanDates, readLanguageConfig } from "@/lib/career-ops";
 import { resolveCodeRoot } from "@/lib/core/code-root.mjs";
-import { dataFolderMissingMessage } from "@/lib/core/data-root.mjs";
+import { dataFolderMissingMessage, unsafeDataRootMessage } from "@/lib/core/data-root.mjs";
 import { resolvePdfPaths, type PdfPaths } from "@/lib/pdf-paths.mjs";
 import { renderAndMarkPdf, writeCvHtml, pdfRunOutcome } from "@/lib/pdf-render.mjs";
-import { createCvEnvelopeFilter, type CvEnvelope } from "@/lib/cv-envelope.mjs";
+import { materializeTailoredCv, withSharedPdfPath } from "@/lib/cv-from-json.mjs";
+import { saveBuiltCv } from "@/lib/pdf-run-save.mjs";
+import { createCvEnvelopeFilter } from "@/lib/cv-envelope.mjs";
 import { createReportEnvelopeFilter } from "@/lib/report-envelope.mjs";
 import { persistEvaluation, evaluateRunOutcome, evaluationOutcomeEvent } from "@/lib/report-persist.mjs";
 import { buildPrompt, isShellSafeCompanyName } from "@/lib/run-prompts.mjs";
 import { isTruncatedJd, prefetchJd } from "@/lib/jd-prefetch.mjs";
+import { isLocalInput, isWorkerReadLocalCapture, readLocalJd } from "@/lib/jd-local.mjs";
 import { runCoreCli } from "@/lib/core-cli";
 import { parseCoverRequest } from "@/lib/cover-brief.mjs";
 import { capabilitiesFor } from "@/lib/worker-capabilities.mjs";
@@ -38,8 +41,12 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const maxDuration = 800; // a real oferta evaluation / pdf-mode CV tailoring + render is heavy and multi-step
 
+// `input` may be a pasted job description (up to MAX_JD_CHARS characters, four
+// UTF-8 bytes at most each) with a cover brief beside it: more than the 1 MiB default.
+const MAX_BODY_BYTES = 4 * 1024 * 1024;
+
 export async function POST(req: Request) {
-  const body = await readJsonObject<{ kind?: string; input?: string; cliId?: string; brief?: unknown; evaluationSections?: unknown }>(req);
+  const body = await readJsonObject<{ kind?: string; input?: string; cliId?: string; brief?: unknown; evaluationSections?: unknown; ats?: unknown }>(req, { maxBytes: MAX_BODY_BYTES });
   if (!body) return new Response(JSON.stringify({ error: "bad json" }), { status: 400 });
   const { kind = "evaluate", input, cliId: requestedCliId, brief } = body;
   const evaluation = kind === "evaluate" ? parseEvaluationOptions(body.evaluationSections) : undefined;
@@ -47,7 +54,17 @@ export async function POST(req: Request) {
   if (!input || !requestedCliId) {
     return new Response(JSON.stringify({ error: "input and cliId required" }), { status: 400 });
   }
-  const userData = careerOpsRoot();
+  let userData: string;
+  try {
+    userData = careerOpsRoot();
+  } catch (err) {
+    const unsafe = unsafeDataRootMessage(err);
+    if (!unsafe) throw err;
+    return new Response(JSON.stringify({ error: unsafe }), {
+      status: 400,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
   if (!fs.existsSync(userData)) {
     return new Response(JSON.stringify({ error: dataFolderMissingMessage(userData) }), {
       status: 400,
@@ -66,9 +83,12 @@ export async function POST(req: Request) {
   const cliId = spec.id;
   const substitution = cliSubstitutionNotice(resolved);
   const capabilities = capabilitiesFor(kind);
-  if (!isCliAllowedForCapabilities(cliId, capabilities)) {
+  if (!isCliAllowedForCapabilities(cliId, capabilities, kind)) {
+    const error = capabilities.writes
+      ? `CLI '${cliId}' cannot run write-capable worker '${kind}' without a verified permission adapter.`
+      : `CLI '${cliId}' cannot run worker '${kind}': it cannot be kept from running shell commands.`;
     return new Response(
-      JSON.stringify({ error: `CLI '${cliId}' cannot run write-capable worker '${kind}' without a verified permission adapter.` }),
+      JSON.stringify({ error }),
       { status: 400, headers: { "Content-Type": "application/json" } },
     );
   }
@@ -109,6 +129,8 @@ export async function POST(req: Request) {
         mode: fs.readFileSync(/* turbopackIgnore: true */ requiredPath, "utf8"),
         canonicalMode: fs.readFileSync(/* turbopackIgnore: true */ path.join(root, "modes/oferta.md"), "utf8"),
         shared: fs.readFileSync(/* turbopackIgnore: true */ path.join(root, "modes/_shared.md"), "utf8"),
+        // sharedFiles[0] is modes/_shared.md; the rest are the declared markets' layers.
+        marketShared: lang.sharedFiles.slice(1).map((rel) => fs.readFileSync(/* turbopackIgnore: true */ path.join(root, rel), "utf8")),
         batch: fs.readFileSync(/* turbopackIgnore: true */ path.join(root, "batch/batch-prompt.md"), "utf8"),
         sections: evaluation.sections,
       });
@@ -136,6 +158,22 @@ export async function POST(req: Request) {
       JSON.stringify({ error: "Add your CV first so I can score this against you — drop it on the home page." }),
       { status: 400, headers: { "Content-Type": "application/json" } },
     );
+  }
+
+  // A pasted job description is evaluated from its archive under jds/ (#7854):
+  // the text is read here, behind the reference and file checks in
+  // jd-local.mjs, and handed to the worker inline, so nothing is fetched. A
+  // plain PDF or HTML capture reference keeps its existing path: it is the run
+  // input, and the worker reads that file itself, as before. Any other `local:`
+  // input is refused before a worker or a tracker guard exists.
+  const localJd = kind === "evaluate" && isLocalInput(input) && !isWorkerReadLocalCapture(input) ? readLocalJd(careerOpsRoot(), input) : null;
+  if (localJd && !localJd.ok) {
+    return Response.json({ error: localJd.error }, { status: 400 });
+  }
+  // The same guard a prefetched JD gets below: text that carries the cut-off
+  // marker is not a whole posting, so it is not scored as one.
+  if (localJd && isTruncatedJd(localJd.text)) {
+    return Response.json({ error: "This job description says it was cut short (it contains \"[Job description truncated here:\"), so it was not scored. Paste the whole posting and try again. No AI run was started." }, { status: 422 });
   }
 
   const today = localISODate();
@@ -192,9 +230,9 @@ export async function POST(req: Request) {
   const userTemplatesDir = dataRoot
     ? await resolveUserTemplatesDir(codeRoot, dataRoot)
     : undefined;
-  // The profile's page_format, read once HERE for the same reason: the worker
-  // fills {{PAGE_WIDTH}}, so the prompt has to name the sheet before the run, and
-  // the render below reuses this stance instead of reading the profile again.
+  // The profile's page_format, read once HERE: the prompt names the marker
+  // before the run, and the render below reuses this stance instead of reading
+  // the profile again.
   // The web used to let the agent pick, which overrode a4/letter and never
   // reached auto.
   const pageFormat: PageFormatSetting | undefined = dataRoot
@@ -204,6 +242,7 @@ export async function POST(req: Request) {
   // the prompt inside the same try so preparation failures release it too. It is
   // taken before the JD prefetch, so a row delete cannot land in that window.
   const writeToken = kind === "evaluate" || kind === "pdf" ? acquireTrackerWrite() : null;
+  const prefetchStartedAt = Date.now();
   let child;
   let instructionFile: ReturnType<typeof writeEvaluationInstructions> | undefined;
   let spill: ReturnType<typeof spillOversizedPrompt> | undefined;
@@ -212,7 +251,7 @@ export async function POST(req: Request) {
     // board that renders its JD from script data looks like an empty shell to the
     // worker and the run ends as "Needs review" on a live posting. null (plain
     // boards, any miss) leaves the worker on its WebFetch path.
-    const prefetch = kind === "evaluate" ? await prefetchJd(input, runCoreCli, req.signal) : null;
+    const prefetch = kind === "evaluate" && !localJd ? await prefetchJd(input, runCoreCli, req.signal) : null;
     // The caller went away while the JD was being read: do not start a worker for nobody.
     if (req.signal.aborted) {
       if (writeToken !== null) releaseTrackerWrite(writeToken);
@@ -247,6 +286,7 @@ export async function POST(req: Request) {
       evaluationInstructions: instructionFile?.reference,
       prefetchedJd,
       closedEvidence,
+      localJd: localJd?.ok ? { reference: localJd.reference, text: localJd.text } : null,
     });
 
     const isClaude = cliId === "claude";
@@ -264,7 +304,9 @@ export async function POST(req: Request) {
     // stdout matches spec.parseEvent below; spec.args stays the plain-text argv the
     // envelope-parsing routes rely on.
     const buildArgs = (p: string) =>
-      isClaude ? claudeCliArgs({ kind, prompt: p }) : (spec.streamArgs ?? spec.args)(p);
+      isClaude
+        ? claudeCliArgs({ kind, prompt: p, codeRoot: path.resolve(codeRoot) === path.resolve(careerOpsRoot()) ? undefined : codeRoot })
+        : (spec.streamArgs ?? spec.args)(p);
     // The prompt inlines the whole _profile.md (#4003), so it can outgrow the OS
     // command-line limit (ENAMETOOLONG on Windows). Every kind that reaches here
     // can Read (see TOOL_SCOPES), so an oversized prompt goes to a file under the
@@ -370,7 +412,10 @@ export async function POST(req: Request) {
       // routinely run past it — and the SIGTERM then surfaced as "didn't save a
       // report" (see the close handler), blaming the CLI for a limit we imposed
       // (#3124). 780s leaves ~20s under maxDuration for a graceful shutdown.
-      const killMs = killMsForKind(kind);
+      // The route's maxDuration clock started before the JD prefetch (server read
+      // plus browser read can take a minute), so the worker gets what is left.
+      // The 60s floor keeps a slow prefetch from starving the worker outright.
+      const killMs = Math.max(killMsForKind(kind) - (Date.now() - prefetchStartedAt), 60_000);
       // Set by the killer so the close handler can tell "we timed it out" apart
       // from "the CLI exited on its own" — different failures, different message.
       let killedByTimeout = false;
@@ -452,8 +497,8 @@ export async function POST(req: Request) {
         for (const w of warnings) send({ type: "text", text: `⚠️ ${w}\n` });
       };
       /** Persist the emitted CV; streams the reason and returns false on failure. */
-      const saveCv = (paths: PdfPaths, envelope: CvEnvelope) => {
-        const written = writeCvHtml({ pdfPaths: paths, html: envelope.html });
+      const saveCv = (paths: PdfPaths, cv: { html: string }) => {
+        const written = writeCvHtml({ pdfPaths: paths, html: cv.html });
         if (!written.ok) send({ type: "error", msg: written.error.slice(0, 200) });
         return written.ok;
       };
@@ -558,23 +603,9 @@ export async function POST(req: Request) {
           close();
         }
       };
-      const renderPdf = async (paths: PdfPaths, envelope: CvEnvelope) => {
+      const renderPdf = async (paths: PdfPaths, format: "letter" | "a4", ats?: { html: string; finalPdf: string } | null) => {
         send({ type: "status", label: "Rendering PDF…" });
-        // renderAndMarkPdf is designed to resolve, never throw — but this is
-        // the one place nothing else awaits or catches this promise (cancel()
-        // only attaches a .finally for the write-token release), so an
-        // unexpected exception here must still close the stream instead of
-        // leaving it — and the write-token — open until process shutdown.
         try {
-          // The profile outranks the agent's pick, and auto maps the country it
-          // named, both through the core (core/page-format.mjs).
-          const sheet = await resolveRenderPageFormat(codeRoot, {
-            setting: pageFormat?.setting ?? null,
-            declared: envelope.format,
-            country: envelope.country,
-          });
-          sendWarnings(sheet.warnings);
-          const format = sheet.format;
           const result = await renderAndMarkPdf({
             spawnFn: spawn,
             execPath: process.execPath,
@@ -583,6 +614,7 @@ export async function POST(req: Request) {
             pdfPaths: paths,
             format,
             reportNum: paths.reportNum,
+            ats,
           });
           if (result.kind === "render-failed") {
             send({ type: "error", msg: result.error.slice(0, 1500) });
@@ -616,7 +648,7 @@ export async function POST(req: Request) {
         if (killedByTimeout) {
           send({
             type: "error",
-            msg: timeoutMessage(killMs, kind),
+            msg: timeoutMessage(killMsForKind(kind), kind),
           });
           return close();
         }
@@ -663,13 +695,63 @@ export async function POST(req: Request) {
             send({ type: "error", msg: "Internal error: the pdf run passed its gate with no CV to save — please report this." });
           } else {
             sendWarnings(envelope.warnings);
-            if (saveCv(pdfPaths, envelope)) {
-              // Tracked so cancel() can defer releasing writeToken until this
-              // settles; close() happens once rendering finishes, not here.
-              pdfRenderPromise = renderPdf(pdfPaths, envelope);
-              return;
-            }
-            // saveCv already streamed the specific reason.
+            // Tracked so cancel() can defer releasing writeToken until this
+            // settles. close() happens once rendering finishes, not here.
+            pdfRenderPromise = withSharedPdfPath(pdfPaths.html, async () => {
+              let scratchDir = "";
+              try {
+                // The profile outranks the agent's pick, and auto maps the
+                // country it named, both through the core (core/page-format.mjs).
+                // The builder copies this sheet onto the JSON payload so the
+                // HTML width and the PDF page are the same size.
+                const sheet = await resolveRenderPageFormat(codeRoot, {
+                  setting: pageFormat?.setting ?? null,
+                  declared: envelope.format,
+                  country: envelope.country,
+                  // A reader that could not load the core reports it here, so the
+                  // run can say the profile was never read instead of letting a
+                  // null look like "nothing stated".
+                  coreUnavailable: pageFormat?.coreUnavailable ?? false,
+                });
+                sendWarnings(sheet.warnings);
+                await saveBuiltCv({
+                  build: async () => {
+                    const built = await materializeTailoredCv({
+                      envelope: { ...envelope, format: sheet.format },
+                      coreRoot: resolveCodeRoot(process.cwd(), process.env),
+                      dataRoot: careerOpsRoot(),
+                      cvTemplate,
+                      userTemplatesDir,
+                      reportFile: pdfPaths.reportFile,
+                      htmlPath: pdfPaths.html,
+                      finalPdf: pdfPaths.finalPdf,
+                      ats: body.ats === true,
+                    });
+                    if (built.ok && built.scratchDir) scratchDir = built.scratchDir;
+                    return built;
+                  },
+                  isClosed: () => closed,
+                  onError: (error) => send({ type: "error", msg: error.slice(0, 200) }),
+                  onWarnings: sendWarnings,
+                  save: (built) => saveCv(pdfPaths, { html: built.html }),
+                  render: (built) => renderPdf(pdfPaths, sheet.format, built.ats),
+                });
+              } catch (e) {
+                send({ type: "error", msg: `PDF rendering crashed unexpectedly: ${e instanceof Error ? e.message : String(e)}`.slice(0, 200) });
+              } finally {
+                // force:true only skips a missing dir. EPERM and EBUSY still throw,
+                // and a throw here used to skip close(), which holds the stream
+                // and the tracker-write guard after the PDF is already done.
+                try {
+                  if (scratchDir) fs.rmSync(scratchDir, { recursive: true, force: true });
+                } catch {
+                  // The run already reported its outcome. A leftover scratch dir is the smaller failure.
+                } finally {
+                  close();
+                }
+              }
+            });
+            return;
           }
           return close();
         }

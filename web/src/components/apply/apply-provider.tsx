@@ -1,15 +1,17 @@
 "use client";
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { useT } from "@/components/i18n-provider";
 import type { ApplyField } from "@/lib/apply/extract";
 import type { ApplyIssue, DriveStep } from "@/lib/apply/issue";
 import { resolveLateSession } from "@/lib/apply/exit.mjs";
+import { withoutReadbackIssues } from "@/lib/apply/prefilled-banner.mjs";
 import { readFillResult, screenForFill } from "@/lib/apply/fill-stream.mjs";
 import { issuesAfterAgent, issuesAfterFill } from "@/lib/apply/handoff-gate.mjs";
 import { sessionFollowUp } from "@/lib/apply/session-result.mjs";
 
 export type FillStep = { fieldId: string; label: string; ok: boolean; thumb?: string };
-type Meta = { needsConfirmation?: boolean };
+type Meta = { needsConfirmation?: boolean; reason?: string };
 type Status = "idle" | "opening" | "driving" | "prefilling" | "ready" | "filling" | "done" | "error";
 
 type ApplyCtx = {
@@ -82,6 +84,11 @@ export function ApplyProvider({ children }: { children: React.ReactNode }) {
   const [error, setError] = useState("");
   const [blockedAts, setBlockedAts] = useState<ApplyCtx["blockedAts"]>(null);
   const [cvAttached, setCvAttached] = useState(false);
+  const t = useT();
+  const tRef = useRef(t);
+  useEffect(() => {
+    tRef.current = t;
+  }, [t]);
   const sessionId = useRef<string | null>(null);
   const companyRef = useRef<string>("");
   // Mirrors `n` for the async fetch below, same reason as companyRef: the
@@ -92,6 +99,9 @@ export function ApplyProvider({ children }: { children: React.ReactNode }) {
   fieldsRef.current = fields;
   const answersRef = useRef<Record<string, string>>({});
   answersRef.current = answers;
+  // Ids the person changed after the draft. The server cannot tell a typed
+  // value from a planner guess unless this list says so.
+  const editedRef = useRef<Set<string>>(new Set());
   // Bumped every time a session is abandoned or replaced. Leaving the page is
   // reachable while a request or stream is still in flight, and none of them can
   // be recalled, so each one carries the generation it started in and drops its
@@ -110,16 +120,28 @@ export function ApplyProvider({ children }: { children: React.ReactNode }) {
   // session response or a navigation.
   const pendingPrefill = useRef(false);
 
+  // The refusal panel for Workday, iCIMS, UKG and apply.handoff_hosts, from the
+  // session open or from a drive that reached one of them. Its window is closed
+  // by then, so the session is dropped too.
+  const showRefusal = useCallback((refusal: { message: string; postingUrl: string; checklistHref: string }) => {
+    sessionId.current = null;
+    setBlockedAts({ message: refusal.message, postingUrl: refusal.postingUrl, checklistHref: refusal.checklistHref });
+    if (refusal.postingUrl) setUrl(refusal.postingUrl);
+    setError(refusal.message);
+    setStatus("error");
+    pendingPrefill.current = false;
+  }, []);
+
   // Stream the agentic drive (the AI reaching the form live) and finalize the
   // session when it succeeds → fields ready → auto-prefill fires.
   const drive = useCallback(async (id: string) => {
     const gen = generation.current;
     setDriveSteps([]);
     try {
-      const r = await fetch("/api/apply/drive", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sessionId: id, cliId: cliId(), goal: "reach" }) });
+      const r = await fetch("/api/apply/drive", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sessionId: id, cliId: cliId(), goal: "reach", application: nRef.current }) });
       if (generation.current !== gen) return; // left mid-drive
       if (!r.body) {
-        setError("The agent couldn't start.");
+        setError(tRef.current("The agent couldn't start."));
         setStatus("error");
         return;
       }
@@ -144,7 +166,13 @@ export function ApplyProvider({ children }: { children: React.ReactNode }) {
             continue;
           }
           if (ev.t === "step") setDriveSteps((p) => [...p, ev as DriveStep]);
-          else if (ev.t === "done") {
+          else if (ev.t === "unsupported") {
+            const followUp = sessionFollowUp(ev);
+            if (followUp.kind === "unsupported") {
+              finished = true;
+              showRefusal(followUp);
+            }
+          } else if (ev.t === "done") {
             finished = true;
             setFields(ev.fields ?? []);
             if (ev.title) setTitle(ev.title);
@@ -152,19 +180,19 @@ export function ApplyProvider({ children }: { children: React.ReactNode }) {
             setStatus("ready"); // → the ready-effect auto-prefills if pending
           } else if (ev.t === "error") {
             finished = true;
-            setError(ev.message || "The agent couldn't reach a fillable form.");
+            setError(ev.message || tRef.current("The agent couldn't reach a fillable form."));
             setStatus("error");
           }
         }
       }
       if (generation.current !== gen) return; // left mid-drive
       if (!finished) {
-        setError("The agent stopped before reaching a form.");
+        setError(tRef.current("The agent stopped before reaching a form."));
         setStatus("error");
       }
     } catch (e) {
       if (generation.current !== gen) return; // left mid-drive
-      setError(`The agent couldn't reach the form: ${e instanceof Error ? e.message : "stream error"}.`);
+      setError(tRef.current("The agent couldn't reach the form: {error}.", { error: e instanceof Error ? e.message : tRef.current("stream error") }));
       setStatus("error");
     }
   }, []);
@@ -180,6 +208,7 @@ export function ApplyProvider({ children }: { children: React.ReactNode }) {
     setError("");
     setFields([]);
     setAnswers({});
+    editedRef.current = new Set();
     setMeta({});
     setSteps([]);
     setShots([]);
@@ -211,11 +240,7 @@ export function ApplyProvider({ children }: { children: React.ReactNode }) {
       }
       const followUp = sessionFollowUp(d);
       if (followUp.kind === "unsupported") {
-        setBlockedAts({ message: followUp.message, postingUrl: followUp.postingUrl, checklistHref: followUp.checklistHref });
-        if (followUp.postingUrl) setUrl(followUp.postingUrl);
-        setError(followUp.message);
-        setStatus("error");
-        pendingPrefill.current = false;
+        showRefusal(followUp);
         return;
       }
       if (d.error) {
@@ -239,7 +264,7 @@ export function ApplyProvider({ children }: { children: React.ReactNode }) {
       setStatus("ready");
     } catch {
       if (generation.current !== gen) return; // left while it was opening
-      setError("Could not open the form.");
+      setError(tRef.current("Could not open the form."));
       setStatus("error");
     }
   }, []);
@@ -248,20 +273,21 @@ export function ApplyProvider({ children }: { children: React.ReactNode }) {
     if (!sessionId.current) return;
     const gen = generation.current;
     if (!cliId()) {
-      setError("Configure a CLI in Config first, then pre-fill from your CV.");
+      setError(tRef.current("Configure a CLI in Config first, then pre-fill from your CV."));
       return;
     }
     setStatus("prefilling");
     setError("");
     setPrefillLog([]);
-    const applyAnswers = (raw: Record<string, { value?: string; needs_confirmation?: boolean }>) => {
+    const applyAnswers = (raw: Record<string, { value?: string; needs_confirmation?: boolean; reason?: string }>) => {
       const a: Record<string, string> = {};
       const m: Record<string, Meta> = {};
       for (const [id, v] of Object.entries(raw)) {
         a[id] = v?.value ?? "";
-        m[id] = { needsConfirmation: !!v?.needs_confirmation };
+        m[id] = { needsConfirmation: !!v?.needs_confirmation, ...(typeof v?.reason === "string" ? { reason: v.reason } : {}) };
       }
       setAnswers(a);
+      editedRef.current = new Set();
       setMeta(m);
     };
     try {
@@ -270,7 +296,7 @@ export function ApplyProvider({ children }: { children: React.ReactNode }) {
       const r = await fetch("/api/apply/prefill", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sessionId: sessionId.current, cliId: cliId(), company: companyRef.current, application: nRef.current }) });
       if (generation.current !== gen) return; // left mid-prefill
       if (!r.body) {
-        setError("Couldn't pre-fill — no response stream.");
+        setError(tRef.current("Couldn't pre-fill — no response stream."));
         setStatus("ready");
         return;
       }
@@ -289,7 +315,7 @@ export function ApplyProvider({ children }: { children: React.ReactNode }) {
           const line = buf.slice(0, nl).trim();
           buf = buf.slice(nl + 1);
           if (!line) continue;
-          let ev: { t?: string; m?: string; el?: number; raw?: string; answers?: Record<string, { value?: string; needs_confirmation?: boolean }>; count?: number; truncated?: boolean };
+          let ev: { t?: string; m?: string; el?: number; raw?: string; answers?: Record<string, { value?: string; needs_confirmation?: boolean; reason?: string }>; count?: number; truncated?: boolean };
           try {
             ev = JSON.parse(line);
           } catch {
@@ -300,21 +326,21 @@ export function ApplyProvider({ children }: { children: React.ReactNode }) {
           } else if (ev.t === "done") {
             got = true;
             applyAnswers(ev.answers ?? {});
-            if ((ev.count ?? 0) === 0) setError("The planner returned 0 answers — see the diagnostics log below.");
-            else if (ev.truncated) setError("The planner was cut off — some fields were recovered, others may be blank. See diagnostics.");
+            if ((ev.count ?? 0) === 0) setError(tRef.current("The planner returned 0 answers — see the diagnostics log below."));
+            else if (ev.truncated) setError(tRef.current("The planner was cut off — some fields were recovered, others may be blank. See diagnostics."));
           } else if (ev.t === "error") {
             sawError = true;
-            setError(ev.m ? `Couldn't pre-fill: ${ev.m}` : "Couldn't pre-fill from your CV.");
+            setError(ev.m ? tRef.current("Couldn't pre-fill: {error}", { error: ev.m }) : tRef.current("Couldn't pre-fill from your CV."));
             setPrefillLog((p) => [...p, `✗ ${ev.m ?? "error"}${ev.raw ? ` — raw tail: ${ev.raw.slice(0, 160)}` : ""}`]);
           }
         }
       }
       if (generation.current !== gen) return; // left mid-prefill
-      if (!got && !sawError) setError("Pre-fill ended without answers — see the diagnostics log below.");
+      if (!got && !sawError) setError(tRef.current("Pre-fill ended without answers — see the diagnostics log below."));
       setStatus("ready");
     } catch (e) {
       if (generation.current !== gen) return; // left mid-prefill
-      setError(`Couldn't pre-fill from your CV: ${e instanceof Error ? e.message : "stream error"}. See diagnostics.`);
+      setError(tRef.current("Couldn't pre-fill from your CV: {error}. See diagnostics.", { error: e instanceof Error ? e.message : tRef.current("stream error") }));
       setStatus("ready");
     }
   }, []);
@@ -334,7 +360,10 @@ export function ApplyProvider({ children }: { children: React.ReactNode }) {
       fs.find((x) => x.id === idOrLabel) ||
       fs.find((x) => x.label.toLowerCase().includes(key)) ||
       fs.find((x) => key.includes(x.label.toLowerCase()) && x.label.length > 2);
-    if (f) setAnswers((prev) => ({ ...prev, [f.id]: value }));
+    if (f) {
+      editedRef.current.add(f.id);
+      setAnswers((prev) => ({ ...prev, [f.id]: value }));
+    }
   }, []);
 
   const fill = useCallback(async () => {
@@ -343,11 +372,16 @@ export function ApplyProvider({ children }: { children: React.ReactNode }) {
     setStatus("filling");
     setSteps([]);
     try {
-      const r = await fetch("/api/apply/fill", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sessionId: sessionId.current, answers, fields, handoff: true, company: companyRef.current, application: nRef.current }) });
+      const r = await fetch("/api/apply/fill", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sessionId: sessionId.current, answers, fields, edited: [...editedRef.current], handoff: true, company: companyRef.current, application: nRef.current }) });
       const d = await r.json();
       // Also stops the escalation below from starting an agent drive on a
       // session the user has already walked away from.
       if (generation.current !== gen) return; // left mid-fill
+      const refusal = sessionFollowUp(d);
+      if (refusal.kind === "unsupported") {
+        showRefusal(refusal);
+        return;
+      }
       if (d.error) {
         setError(d.error);
         setStatus("error");
@@ -355,9 +389,10 @@ export function ApplyProvider({ children }: { children: React.ReactNode }) {
       }
       setSteps(d.steps ?? []);
       if (typeof d.cvAttached === "boolean") setCvAttached(d.cvAttached);
-      // Gaps stay up while the request runs. This body is what replaces them.
-      setIssues((prev) => issuesAfterFill(prev, Array.isArray(d.issues) ? d.issues as ApplyIssue[] : []));
-      if (d.navigated) setError("Heads up: the form's page changed during fill — review it carefully before submitting (career-ops never submits for you).");
+      // A later fill replaces the last read-back and the last handoff gaps.
+      const incoming = Array.isArray(d.issues) ? (d.issues as ApplyIssue[]) : [];
+      setIssues((prev) => issuesAfterFill(withoutReadbackIssues(prev), incoming));
+      if (d.navigated) setError(tRef.current("Heads up: the form's page changed during fill — review it carefully before submitting (career-ops never submits for you)."));
       if (d.handedOff) {
         setStatus("done");
         // ESCALATION ("si no va, full agente"): if deterministic fill clearly
@@ -373,7 +408,7 @@ export function ApplyProvider({ children }: { children: React.ReactNode }) {
       }
     } catch {
       if (generation.current !== gen) return; // left mid-fill
-      setError("Fill failed.");
+      setError(tRef.current("Fill failed."));
       setStatus("error");
     }
   }, [answers, fields]);
@@ -387,6 +422,7 @@ export function ApplyProvider({ children }: { children: React.ReactNode }) {
     const fs = fieldsRef.current;
     const a = answersRef.current;
     const ans = fs.filter((f) => f.type !== "file").map((f) => ({ id: f.id, label: f.label || f.id, value: a[f.id] || "" }));
+    const editedLabels = fs.filter((f) => editedRef.current.has(f.id)).map((f) => f.label || f.id);
     setDriveSteps([]);
     setError("");
     setStatus("filling");
@@ -394,14 +430,18 @@ export function ApplyProvider({ children }: { children: React.ReactNode }) {
     const controller = new AbortController();
     fillAbort.current = controller;
     try {
-      const r = await fetch("/api/apply/drive", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sessionId: sessionId.current, cliId: cliId(), goal: "full", answers: ans, company: companyRef.current, application: nRef.current }), signal: controller.signal });
+      const r = await fetch("/api/apply/drive", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sessionId: sessionId.current, cliId: cliId(), goal: "full", answers: ans, editedLabels, company: companyRef.current, application: nRef.current }), signal: controller.signal });
       if (controller.signal.aborted || generation.current !== gen) return; // left mid-fill
       const result = await readFillResult(r, (step) => setDriveSteps((p) => [...p, step]), () => generation.current === gen, controller.signal);
       if (!result || controller.signal.aborted || generation.current !== gen) return; // left mid-fill
+      if (result.status === "unsupported") {
+        showRefusal(result);
+        return;
+      }
       const outcome = screenForFill(result);
       const gaps = "gaps" in outcome && outcome.gaps?.length ? outcome.gaps : [];
       if (gaps.length || outcome.status === "done") {
-        setIssues((prev) => issuesAfterAgent(prev, {
+        setIssues((prev) => issuesAfterAgent(withoutReadbackIssues(prev), {
           gaps,
           note: outcome.status === "done" ? outcome.issue : "",
         }));
@@ -411,12 +451,12 @@ export function ApplyProvider({ children }: { children: React.ReactNode }) {
       } else if (gaps.length) {
         setStatus("ready");
       } else {
-        setError(outcome.error || "The agent couldn't finish. Check the real form before trying again.");
+        setError(outcome.error || tRef.current("The agent couldn't finish. Check the real form before trying again."));
         setStatus(outcome.status);
       }
     } catch (e) {
       if (controller.signal.aborted || generation.current !== gen) return; // left mid-fill
-      setError(`The agent couldn't fill the form: ${e instanceof Error ? e.message : "stream error"}. Check the real form before trying again.`);
+      setError(tRef.current("The agent couldn't fill the form: {error}. Check the real form before trying again.", { error: e instanceof Error ? e.message : tRef.current("stream error") }));
       setStatus("ready");
     }
   }, []);
@@ -441,6 +481,7 @@ export function ApplyProvider({ children }: { children: React.ReactNode }) {
     setFrom("");
     setFields([]);
     setAnswers({});
+    editedRef.current = new Set();
     setMeta({});
     setSteps([]);
     setShots([]);
