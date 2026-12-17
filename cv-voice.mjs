@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { metricClaims, stripMarkup } from './verify-cv-facts.mjs';
+import { comparisonUsesZh, metricClaims, sourceMetricClaims, stripMarkup } from './verify-cv-facts.mjs';
 
 export const BANNED_PHRASES = [
   'passionate about',
@@ -142,7 +142,7 @@ export function candidateOwnWords(root) {
   const dnaPath = join(root, 'voice-dna.md');
   if (existsSync(dnaPath)) chunks.push(wordingFromVoiceDna(readFileSync(dnaPath, 'utf8')));
   const factsPath = join(root, 'config', 'cv-facts.json');
-  if (existsSync(factsPath)) chunks.push(wordingFromFacts(readFileSync(factsPath, 'utf8')));
+  if (existsSync(factsPath)) chunks.push(wordingFromFacts(readFileSync(factsPath, 'utf8').replace(/^\uFEFF/, '')));
   return chunks.filter(Boolean).join('\n');
 }
 
@@ -186,8 +186,9 @@ export function voiceIssues(generated, source) {
     }
   }
 
-  const allowed = metricClaims(sourceText);
-  for (const claim of metricClaims(String(generated ?? ''))) {
+  const zhOwned = comparisonUsesZh(generated, sourceText);
+  const allowed = sourceMetricClaims(sourceText, { zhOwned });
+  for (const claim of metricClaims(String(generated ?? ''), { zhOwned })) {
     if (!allowed.has(claim)) push('invented-number', claim);
   }
   return issues;
